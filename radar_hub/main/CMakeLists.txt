@@ -1,0 +1,28 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "sys_rtc.c"
+        "sys_storage.c"
+        "sys_supervisor.c"
+        "actuators.c"
+        "ld2450.c"
+        "alarm_fsm.c"
+        "cam_spi.c"
+        "cam_flasher.c"
+        "radar_png.c"
+        "bale_tls.c"
+        "sim800_modem.c"
+        "cmd_dispatch.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        esp_partition
+        app_update
+        mbedtls
+        esp_driver_gpio
+        esp_driver_uart
+        esp_driver_spi
+        esp_driver_ledc
+        esp_timer
+        esp_hw_support
+        esp_system
+)

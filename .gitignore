@@ -1,0 +1,36 @@
+# ESP-IDF build artifacts & generated configs
+**/build/
+**/managed_components/
+**/dependencies.lock
+**/sdkconfig
+**/sdkconfig.old
+*.bin
+*.elf
+*.map
+*.o
+*.obj
+*.a
+*.d
+
+# Secrets & local credentials
+radar_hub/main/secrets.h
+**/.env
+*.key
+*.pem
+
+# Python / OS / captured media
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db
+*.jpg
+*.jpeg
+*.png
+
+# Legacy / local scratch directories
+firmware/
+pc_radar/
+bale_bot/
+hw_verify_main/
+hw_verify_cam/
