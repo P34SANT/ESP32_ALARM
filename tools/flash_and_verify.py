@@ -100,9 +100,18 @@ class MainBridge:
 
     def cmd(self, line: str, expect_prefix: str, timeout: float = 10.0) -> str:
         self.ser.reset_input_buffer()
-        self.ser.write((line + "\n").encode("ascii"))
-        self.ser.flush()
+        payload = (line + "\n").encode("ascii")
+        if len(payload) > 128:
+            for i in range(0, len(payload), 64):
+                self.ser.write(payload[i:i + 64])
+                self.ser.flush()
+                if i + 64 < len(payload):
+                    time.sleep(0.0015)
+        else:
+            self.ser.write(payload)
+            self.ser.flush()
         deadline = time.time() + timeout
+        seen = []
         while time.time() < deadline:
             raw = self.ser.readline()
             if not raw:
@@ -114,7 +123,10 @@ class MainBridge:
                 return txt
             if txt.startswith("@ERR ") or txt.startswith("@SLIP_ERR "):
                 return txt
-        raise TimeoutError(f"Timeout waiting for {expect_prefix} after '{line[:40]}'")
+            if len(seen) < 5:
+                seen.append(txt[:120])
+        extra = f" (seen={seen})" if seen else ""
+        raise TimeoutError(f"Timeout waiting for {expect_prefix} after '{line[:40]}'{extra}")
 
     def cmd_json(self, line: str, tag: str, timeout: float = 12.0) -> dict:
         prefix = f"@{tag} "
@@ -127,8 +139,28 @@ class MainBridge:
         pkt = struct.pack("<BBHI", 0x00, op, len(data), checksum) + data
         encoded = slip_encode(pkt)
         hex_tx = encoded.hex().upper()
-        resp = self.cmd(f"SLIP {timeout_ms} {hex_tx}", "@SLIP ", timeout=timeout_ms / 1000.0 + 3.0)
-        if not resp.startswith("@SLIP "):
+        resp = None
+        for attempt in range(1, 4):
+            try:
+                resp = self.cmd(f"SLIP {timeout_ms} {hex_tx}", "@SLIP ", timeout=timeout_ms / 1000.0 + 3.0)
+                if resp.startswith("@SLIP_ERR bad_hex"):
+                    if attempt < 3:
+                        print(f"    [RETRY {attempt}/3] SLIP op 0x{op:02X} got {resp}, flushing line buffer", flush=True)
+                        self.ser.write(b"\n")
+                        self.ser.flush()
+                        time.sleep(0.15)
+                        self.ser.reset_input_buffer()
+                        continue
+                break
+            except TimeoutError as exc:
+                if attempt >= 3:
+                    raise
+                print(f"    [RETRY {attempt}/3] SLIP op 0x{op:02X} timeout ({exc}), flushing line buffer", flush=True)
+                self.ser.write(b"\n")
+                self.ser.flush()
+                time.sleep(0.15)
+                self.ser.reset_input_buffer()
+        if resp is None or not resp.startswith("@SLIP "):
             raise RuntimeError(f"SLIP op 0x{op:02X} failed: {resp}")
         raw_rx = bytes.fromhex(resp[6:].strip())
         dec = slip_decode(raw_rx)

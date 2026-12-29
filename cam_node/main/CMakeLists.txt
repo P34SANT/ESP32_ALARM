@@ -8,4 +8,5 @@ idf_component_register(
         esp_timer
         esp_hw_support
         espressif__esp32-camera
+        espressif__esp_jpeg
 )

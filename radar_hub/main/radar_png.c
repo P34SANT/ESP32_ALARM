@@ -4,7 +4,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "esp_timer.h"
 #include "sys_rtc.h"
+#include "alarm_fsm.h"
 
 /* 320x240 4-bit indexed PNG compressed with RFC 1951 Fixed-Huffman DEFLATE (BFINAL=1, BTYPE=01).
  * Uses literal + RLE (d=1) + prev-scanline (d=161) matches -> typical ~2.5-5 KB output. */
@@ -523,4 +525,112 @@ bool radar_png_build(const ld_snapshot_t *snap,
     *out_buf = s_png_buf;
     *out_len = pos;
     return true;
+}
+
+/* ---------- Option A Pure Color-Block Live Graph (11x7, zero ASCII lines) ---------- */
+
+void radar_format_live_blocks(const ld_snapshot_t *snap,
+                              const sec_config_t *cfg,
+                              int csq,
+                              bool lamp_on,
+                              bool siren_on,
+                              const cam_vision_t *vis,
+                              char *out,
+                              size_t out_sz)
+{
+    if (!snap || !cfg || !out || out_sz == 0) return;
+
+    char ts[24];
+    sys_rtc_fmt((uint32_t)sys_rtc_now_unix(), (uint32_t)(esp_timer_get_time() / 1000000LL), ts, sizeof(ts));
+    const char *short_t = (strlen(ts) >= 19) ? (ts + 11) : ts;
+
+    int pos = snprintf(out, out_sz, "LIVE %s · %s · %uHz\n\n",
+                       short_t, alarm_fsm_state_name(alarm_fsm_get_state()),
+                       (unsigned)snap->hz);
+
+    /* 7 rows (y = 6000 mm down to 0 mm) x 11 cols (x = -3000 mm to +3000 mm) */
+    const int rows = 7;
+    const int cols = 11;
+    uint8_t grid[7][11]; /* 0=BG, 1=ZONE, 2=MASK, 3=OUT_T, 4=IN_T, 5=ALARM_T, 6=ORIGIN */
+    memset(grid, 0, sizeof(grid));
+
+    for (int r = 0; r < rows; ++r) {
+        int32_t ym = (int32_t)((rows - 1 - r) * 1000);
+        for (int c = 0; c < cols; ++c) {
+            int32_t xm = (int32_t)((c - 5) * 600);
+            if (xm >= cfg->zone_xmin_mm && xm <= cfg->zone_xmax_mm &&
+                ym >= cfg->zone_ymin_mm && ym <= cfg->zone_ymax_mm) {
+                grid[r][c] = 1;
+            }
+            if (cfg->mask_enabled &&
+                xm >= cfg->mask_xmin_mm && xm <= cfg->mask_xmax_mm &&
+                ym >= cfg->mask_ymin_mm && ym <= cfg->mask_ymax_mm) {
+                grid[r][c] = 2;
+            }
+        }
+    }
+    grid[6][5] = 6; /* Radar sensor origin (0,0) */
+
+    for (int i = 0; i < 3; ++i) {
+        const ld_target_t *t = &snap->targets[i];
+        if (!t->active) continue;
+        int c = (int)lroundf((float)t->x_mm / 600.0f) + 5;
+        int r = (rows - 1) - (int)lroundf((float)t->y_mm / 1000.0f);
+        if (c < 0) c = 0;
+        if (c >= cols) c = cols - 1;
+        if (r < 0) r = 0;
+        if (r >= rows) r = rows - 1;
+        if (t->inside) grid[r][c] = snap->alarm_active ? 5 : 4;
+        else grid[r][c] = 3;
+    }
+
+    static const char *glyphs[7] = {
+        "\xE2\xAC\x9B",         /* ⬛ outside */
+        "\xF0\x9F\x9F\xA6",     /* 🟦 room zone */
+        "\xF0\x9F\x9F\xA8",     /* 🟨 mask zone */
+        "\xE2\xAC\x9C",         /* ⬜ target outside */
+        "\xF0\x9F\x9F\xA2",     /* 🟢 target inside */
+        "\xF0\x9F\x94\xB4",     /* 🔴 alarm target */
+        "\xF0\x9F\x93\xA1",     /* 📡 sensor origin */
+    };
+
+    for (int r = 0; r < rows && pos + 80 < (int)out_sz; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            pos += snprintf(out + pos, out_sz - pos, "%s", glyphs[grid[r][c]]);
+        }
+        int ym_lbl = (rows - 1 - r);
+        if ((ym_lbl % 2) == 0) {
+            pos += snprintf(out + pos, out_sz - pos, " %dm\n", ym_lbl);
+        } else {
+            pos += snprintf(out + pos, out_sz - pos, "\n");
+        }
+    }
+
+    pos += snprintf(out + pos, out_sz - pos, "\n");
+    if (snap->active_count == 0) {
+        pos += snprintf(out + pos, out_sz - pos, "No targets in range\n");
+    } else {
+        for (int i = 0; i < 3 && pos + 80 < (int)out_sz; ++i) {
+            const ld_target_t *t = &snap->targets[i];
+            if (!t->active) continue;
+            const char *dot = t->inside ? (snap->alarm_active ? "\xF0\x9F\x94\xB4" : "\xF0\x9F\x9F\xA2") : "\xE2\xAC\x9C";
+            pos += snprintf(out + pos, out_sz - pos,
+                            "%s T%d %+.2f,%.2fm · %+dcm/s · %s\n",
+                            dot, i + 1,
+                            (double)t->x_mm / 1000.0, (double)t->y_mm / 1000.0,
+                            (int)t->speed_cms,
+                            t->masked ? "MASK" : (t->inside ? "IN" : "OUT"));
+        }
+    }
+
+    if (pos + 64 < (int)out_sz) {
+        if (vis) {
+            snprintf(out + pos, out_sz - pos, "Lamp:%s · Siren:%s · Q:%d · Vis:%u%%",
+                     lamp_on ? "ON" : "OFF", siren_on ? "ON" : "OFF",
+                     csq, (unsigned)vis->vis_max);
+        } else {
+            snprintf(out + pos, out_sz - pos, "Lamp:%s · Siren:%s · Q:%d",
+                     lamp_on ? "ON" : "OFF", siren_on ? "ON" : "OFF", csq);
+        }
+    }
 }

@@ -18,6 +18,10 @@
 #define CMD_PING        0x01
 #define CMD_CAPTURE     0x02
 #define CMD_READ_CHUNK  0x03
+#define CMD_PREP_RING   0x04
+#define CMD_GET_VISION  0x05
+
+#define ROFF_VISION     0xFFFFFFFEUL
 
 #define ST_IDLE         0
 #define ST_CAPTURING    1
@@ -52,6 +56,8 @@ static bool                s_stream_held = false;
 static uint32_t            s_seq = 1;
 static volatile uint8_t    s_led_mode = CAM_LED_DISARMED;
 static char                s_last_diag[128] = "";
+static cam_vision_t        s_cached_vis;
+static portMUX_TYPE        s_vis_lock = portMUX_INITIALIZER_UNLOCKED;
 
 WORD_ALIGNED_ATTR static uint8_t s_tx[SPI_FRAME_SIZE];
 WORD_ALIGNED_ATTR static uint8_t s_rx[SPI_FRAME_SIZE];
@@ -77,7 +83,7 @@ static bool spi_xfer_locked(uint8_t cmd, uint8_t flags, uint32_t offset, spi_res
     req->magic[0] = 0xA5;
     req->magic[1] = 0x5A;
     req->cmd = cmd;
-    req->flags = (uint8_t)((flags & 0x01u) | 0x08u | ((s_led_mode & 0x03u) << 1));
+    req->flags = (uint8_t)((flags & 0xF1u) | 0x08u | ((s_led_mode & 0x03u) << 1));
     req->offset = offset;
     req->seq = s_seq++;
     memset(s_rx, 0, sizeof(s_rx));
@@ -203,6 +209,75 @@ bool cam_spi_ping(bool *out_cam_ok, uint32_t *out_uptime_ms)
         if (out_uptime_ms) *out_uptime_ms = r.uptime_ms;
     }
     return ok;
+}
+
+bool cam_spi_get_vision(cam_vision_t *out)
+{
+    if (!s_spi_mux) return false;
+    if (xSemaphoreTake(s_spi_mux, pdMS_TO_TICKS(250)) != pdTRUE) return false;
+    spi_resp_pkt_t r;
+    bool ok = false;
+    if (spi_xfer_locked(CMD_GET_VISION, 0, 0, &r)) {
+        vTaskDelay(pdMS_TO_TICKS(6));
+        if (spi_xfer_locked(CMD_PING, 0, 0, &r) &&
+            r.reply_offset == ROFF_VISION &&
+            r.chunk_len == sizeof(cam_vision_t) &&
+            crc16_ccitt(r.payload, sizeof(cam_vision_t)) == r.chunk_crc16) {
+            cam_vision_t v;
+            memcpy(&v, r.payload, sizeof(v));
+            portENTER_CRITICAL(&s_vis_lock);
+            s_cached_vis = v;
+            portEXIT_CRITICAL(&s_vis_lock);
+            if (out) *out = v;
+            ok = true;
+        }
+    }
+    xSemaphoreGive(s_spi_mux);
+    return ok;
+}
+
+void cam_spi_get_cached_vision(cam_vision_t *out)
+{
+    if (!out) return;
+    portENTER_CRITICAL(&s_vis_lock);
+    *out = s_cached_vis;
+    portEXIT_CRITICAL(&s_vis_lock);
+}
+
+bool cam_spi_prepare_ring_jpeg(uint8_t steps_back, uint32_t *out_size)
+{
+    if (!s_spi_mux || !out_size) return false;
+    if (xSemaphoreTake(s_spi_mux, pdMS_TO_TICKS(3000)) != pdTRUE) {
+        snprintf(s_last_diag, sizeof(s_last_diag), "ring_mux_tmo");
+        return false;
+    }
+    spi_resp_pkt_t r;
+    uint8_t flags = (uint8_t)((steps_back & 0x0Fu) << 4);
+    if (!spi_xfer_locked(CMD_PREP_RING, flags, 0, &r)) {
+        snprintf(s_last_diag, sizeof(s_last_diag), "ring_xfer_fail");
+        xSemaphoreGive(s_spi_mux);
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(15));
+    bool ok = false;
+    uint32_t jsz = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (spi_xfer_locked(CMD_PING, 0, 0, &r) && r.state == ST_READY && r.jpeg_size > 100) {
+            jsz = r.jpeg_size;
+            ok = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!ok) {
+        snprintf(s_last_diag, sizeof(s_last_diag), "ring_not_ready_st=%u", (unsigned)r.state);
+        xSemaphoreGive(s_spi_mux);
+        return false;
+    }
+    *out_size = jsz;
+    s_stream_held = true;
+    s_last_diag[0] = '\0';
+    return true;
 }
 
 bool cam_spi_prepare_jpeg(bool flash_en, uint32_t *out_size)

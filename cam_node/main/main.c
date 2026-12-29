@@ -1,6 +1,8 @@
+#include <math.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -13,6 +15,7 @@
 #include "esp_mac.h"
 #include "esp_psram.h"
 #include "esp_timer.h"
+#include "jpeg_decoder.h"
 
 /* AI-Thinker ESP32-CAM OV2640 Pinout */
 #define CAM_PIN_PWDN    32
@@ -52,10 +55,27 @@ enum {
 #define SPI_PAYLOAD_MAX 1000
 #define SNAP_BUF_MAX    (128 * 1024)
 
+/* Pre-trigger circular JPEG ring buffer in 8 MB PSRAM */
+#define RING_SLOTS      12
+#define RING_SLOT_MAX   (64 * 1024)
+#define RING_TICK_MS    700
+
+/* 1/8-scale VGA decode (80x60) for AE/AWB-invariant structural diff */
+#define VIS_W           80
+#define VIS_H           60
+#define TILE_COLS       8
+#define TILE_ROWS       6
+#define TILE_COUNT      (TILE_COLS * TILE_ROWS) /* 48 tiles of 10x10 px */
+
 /* Protocol Commands from Master */
 #define CMD_PING        0x01
 #define CMD_CAPTURE     0x02
 #define CMD_READ_CHUNK  0x03
+#define CMD_PREP_RING   0x04
+#define CMD_GET_VISION  0x05
+
+/* Special reply_offset tag for vision telemetry packet */
+#define ROFF_VISION     0xFFFFFFFEUL
 
 /* Snapshot State */
 #define ST_IDLE         0
@@ -66,10 +86,25 @@ enum {
 typedef struct __attribute__((packed)) {
     uint8_t  magic[2];   /* 0xA5, 0x5A */
     uint8_t  cmd;
-    uint8_t  flags;      /* bit 0 = flash enable */
+    uint8_t  flags;      /* bit0=flash, bits[2:1]=led_mode, bit3=led_valid, bits[7:4]=ring_back */
     uint32_t offset;
     uint32_t seq;
 } spi_req_hdr_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  vis_left;
+    uint8_t  vis_center;
+    uint8_t  vis_right;
+    uint8_t  vis_max;
+    uint8_t  ring_count;
+    uint8_t  luma_mean;
+    uint8_t  dark_flag;
+    uint8_t  tamper_flag;
+    uint32_t bg_frames;
+    uint32_t ring_seq;
+} cam_vision_t;
+
+_Static_assert(sizeof(cam_vision_t) == 16, "cam_vision_t must be 16 bytes");
 
 typedef struct __attribute__((packed)) {
     char     magic[4];       /* "CAM2" */
@@ -77,7 +112,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  state;          /* ST_* */
     uint16_t chunk_len;
     uint32_t jpeg_size;
-    uint32_t reply_offset;   /* 0xFFFFFFFF for status-only */
+    uint32_t reply_offset;   /* 0xFFFFFFFF status-only, 0xFFFFFFFE vision telemetry */
     uint16_t jpeg_crc16;
     uint16_t chunk_crc16;
     uint32_t uptime_ms;
@@ -86,16 +121,38 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(spi_resp_pkt_t) == SPI_FRAME_SIZE, "spi_resp_pkt_t must be 1024 bytes");
 
+typedef struct {
+    uint8_t *buf;
+    uint32_t len;
+    uint16_t crc16;
+} ring_slot_t;
+
 static bool              s_cam_ok = false;
 static uint8_t          *s_snap_buf = NULL;
 static size_t            s_snap_cap = 0;
 static SemaphoreHandle_t s_snap_mux = NULL;
+static SemaphoreHandle_t s_ring_mux = NULL;
 static TaskHandle_t      s_cap_task = NULL;
+
+static ring_slot_t       s_ring[RING_SLOTS];
+static uint8_t           s_ring_head = 0;    /* Next write slot */
+static uint8_t           s_ring_count = 0;   /* Valid slots (0..RING_SLOTS) */
+static uint32_t          s_ring_seq = 0;
+
+/* Vision scratch buffers (allocated once at boot, zero runtime malloc) */
+static uint16_t         *s_dec_rgb565 = NULL;
+static uint8_t          *s_dec_work = NULL;
+static uint8_t           s_luma[VIS_W * VIS_H];
+static float             s_bg[TILE_COUNT];
+static uint32_t          s_bg_frames = 0;
+static cam_vision_t      s_vision;
+static portMUX_TYPE      s_vis_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile uint8_t  s_state = ST_IDLE;
 static volatile uint32_t s_jpeg_size = 0;
 static volatile uint16_t s_jpeg_crc16 = 0;
 static volatile bool     s_req_flash = false;
+static volatile bool     s_req_capture = false;
 static volatile uint32_t s_frame_id = 0;
 static volatile uint8_t  s_led_mode = CAM_LED_DISARMED;
 static uint32_t          s_led_step = 0;
@@ -178,57 +235,237 @@ static bool init_camera(void)
     return true;
 }
 
+static void init_ring_and_vision(void)
+{
+    s_ring_mux = xSemaphoreCreateMutex();
+    memset(&s_vision, 0, sizeof(s_vision));
+    memset(s_bg, 0, sizeof(s_bg));
+
+    for (int i = 0; i < RING_SLOTS; ++i) {
+        s_ring[i].buf = (uint8_t *)heap_caps_malloc(RING_SLOT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_ring[i].len = 0;
+        s_ring[i].crc16 = 0;
+    }
+    s_dec_rgb565 = (uint16_t *)heap_caps_malloc(VIS_W * VIS_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_dec_rgb565) s_dec_rgb565 = (uint16_t *)malloc(VIS_W * VIS_H * 2);
+    s_dec_work = (uint8_t *)malloc(4096);
+}
+
+static void analyze_frame_vision(const uint8_t *jpg, size_t jpg_len)
+{
+    if (!jpg || jpg_len < 64 || !s_dec_rgb565 || !s_dec_work) return;
+
+    esp_jpeg_image_cfg_t jcfg = {
+        .indata = (uint8_t *)jpg,
+        .indata_size = (uint32_t)jpg_len,
+        .outbuf = (uint8_t *)s_dec_rgb565,
+        .outbuf_size = VIS_W * VIS_H * 2,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_1_8,
+        .flags = { .swap_color_bytes = 0 },
+        .advanced = {
+            .working_buffer = s_dec_work,
+            .working_buffer_size = 4096,
+        },
+    };
+    esp_jpeg_image_output_t out_img;
+    if (esp_jpeg_decode(&jcfg, &out_img) != ESP_OK ||
+        out_img.width != VIS_W || out_img.height != VIS_H) {
+        return;
+    }
+
+    uint32_t luma_sum = 0;
+    for (int i = 0; i < VIS_W * VIS_H; ++i) {
+        uint16_t px = s_dec_rgb565[i];
+        uint32_t r = ((px >> 11) & 0x1F) << 3;
+        uint32_t g = ((px >> 5) & 0x3F) << 2;
+        uint32_t b = (px & 0x1F) << 3;
+        uint8_t y = (uint8_t)((r * 77u + g * 150u + b * 29u) >> 8);
+        s_luma[i] = y;
+        luma_sum += y;
+    }
+    uint32_t luma_mean = luma_sum / (VIS_W * VIS_H);
+    bool dark = (luma_mean < 35);
+
+    uint32_t edge_total = 0;
+    float col_score[3] = { 0.0f, 0.0f, 0.0f };
+    int col_cnt[3] = { 0, 0, 0 };
+
+    for (int ty = 0; ty < TILE_ROWS; ++ty) {
+        for (int tx = 0; tx < TILE_COLS; ++tx) {
+            uint32_t t_luma = 0;
+            uint32_t t_edge = 0;
+            int y0 = ty * 10;
+            int x0 = tx * 10;
+            for (int y = y0; y < y0 + 9; ++y) {
+                const uint8_t *row = &s_luma[y * VIS_W + x0];
+                const uint8_t *nxt = &s_luma[(y + 1) * VIS_W + x0];
+                for (int x = 0; x < 9; ++x) {
+                    t_luma += row[x];
+                    int gx = abs((int)row[x + 1] - (int)row[x]);
+                    int gy = abs((int)nxt[x] - (int)row[x]);
+                    t_edge += (uint32_t)(gx + gy);
+                }
+            }
+            edge_total += t_edge;
+            float tile_l = (float)t_luma / 81.0f;
+            float tile_e = (float)t_edge / 81.0f;
+            /* AE/AWB-invariant normalized structural edge signature */
+            float sig = (tile_e * 64.0f) / (tile_l + 16.0f);
+
+            int idx = ty * TILE_COLS + tx;
+            if (s_bg_frames == 0) {
+                s_bg[idx] = sig;
+            } else {
+                float diff = fabsf(sig - s_bg[idx]);
+                float norm = (diff * 100.0f) / (s_bg[idx] + 12.0f);
+                if (norm > 100.0f) norm = 100.0f;
+
+                /* Update background EMA slowly (faster during first 8 frames) */
+                float alpha = (s_bg_frames < 8) ? 0.25f : ((norm < 22.0f) ? 0.025f : 0.004f);
+                s_bg[idx] = alpha * sig + (1.0f - alpha) * s_bg[idx];
+
+                /* Map 8 columns into overlapping Left (0..2), Center (2..5), Right (5..7) */
+                if (tx <= 2) { col_score[0] += norm; col_cnt[0]++; }
+                if (tx >= 2 && tx <= 5) { col_score[1] += norm; col_cnt[1]++; }
+                if (tx >= 5) { col_score[2] += norm; col_cnt[2]++; }
+            }
+        }
+    }
+
+    uint32_t edge_mean = edge_total / (TILE_COUNT * 81U);
+    bool tamper = (jpg_len < 2200) || (edge_mean < 4 && luma_mean > 15);
+    if (s_bg_frames < 0xFFFFFFFFUL) s_bg_frames++;
+
+    uint8_t sL = col_cnt[0] ? (uint8_t)lroundf(col_score[0] / (float)col_cnt[0]) : 0;
+    uint8_t sC = col_cnt[1] ? (uint8_t)lroundf(col_score[1] / (float)col_cnt[1]) : 0;
+    uint8_t sR = col_cnt[2] ? (uint8_t)lroundf(col_score[2] / (float)col_cnt[2]) : 0;
+    uint8_t sM = sL;
+    if (sC > sM) sM = sC;
+    if (sR > sM) sM = sR;
+
+    portENTER_CRITICAL(&s_vis_lock);
+    s_vision.vis_left = sL;
+    s_vision.vis_center = sC;
+    s_vision.vis_right = sR;
+    s_vision.vis_max = sM;
+    s_vision.ring_count = s_ring_count;
+    s_vision.luma_mean = (uint8_t)luma_mean;
+    s_vision.dark_flag = dark ? 1 : 0;
+    s_vision.tamper_flag = tamper ? 1 : 0;
+    s_vision.bg_frames = s_bg_frames;
+    s_vision.ring_seq = s_ring_seq;
+    portEXIT_CRITICAL(&s_vis_lock);
+}
+
+static void store_ring_frame(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 100 || len > RING_SLOT_MAX || buf[0] != 0xFF || buf[1] != 0xD8) return;
+    if (!s_ring_mux) return;
+    uint16_t crc = crc16_ccitt(buf, len);
+    if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(50)) == pdTRUE) {
+        ring_slot_t *slot = &s_ring[s_ring_head];
+        if (slot->buf) {
+            memcpy(slot->buf, buf, len);
+            slot->len = (uint32_t)len;
+            slot->crc16 = crc;
+            s_ring_head = (uint8_t)((s_ring_head + 1) % RING_SLOTS);
+            if (s_ring_count < RING_SLOTS) s_ring_count++;
+            s_ring_seq++;
+        }
+        xSemaphoreGive(s_ring_mux);
+    }
+}
+
+static void prep_ring_to_snap(uint8_t steps_back)
+{
+    if (!s_ring_mux || !s_snap_mux || !s_snap_buf) { s_state = ST_ERR; return; }
+    if (xSemaphoreTake(s_ring_mux, pdMS_TO_TICKS(100)) != pdTRUE) { s_state = ST_ERR; return; }
+    if (s_ring_count == 0) {
+        xSemaphoreGive(s_ring_mux);
+        s_state = ST_ERR;
+        return;
+    }
+    if (steps_back >= s_ring_count) steps_back = (uint8_t)(s_ring_count - 1);
+    int idx = (int)s_ring_head - 1 - (int)steps_back;
+    while (idx < 0) idx += RING_SLOTS;
+    ring_slot_t *slot = &s_ring[idx];
+
+    if (slot->buf && slot->len > 100 && slot->len <= s_snap_cap &&
+        xSemaphoreTake(s_snap_mux, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memcpy(s_snap_buf, slot->buf, slot->len);
+        s_jpeg_size = slot->len;
+        s_jpeg_crc16 = slot->crc16;
+        s_state = ST_READY;
+        xSemaphoreGive(s_snap_mux);
+    } else {
+        s_state = ST_ERR;
+    }
+    xSemaphoreGive(s_ring_mux);
+}
+
 static void capture_task(void *arg)
 {
     (void)arg;
     while (1) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(RING_TICK_MS));
         if (!s_cam_ok || !s_snap_buf) {
-            s_state = ST_ERR;
+            if (notified || s_req_capture) { s_req_capture = false; s_state = ST_ERR; }
             continue;
         }
 
-        bool flash = s_req_flash;
-        if (flash) {
-            gpio_set_level(CAM_PIN_FLASH, 1);
-            vTaskDelay(pdMS_TO_TICKS(140));
-        }
+        if (notified || s_req_capture) {
+            s_req_capture = false;
+            bool flash = s_req_flash;
+            if (flash) {
+                gpio_set_level(CAM_PIN_FLASH, 1);
+                vTaskDelay(pdMS_TO_TICKS(140));
+            }
+            camera_fb_t *stale = esp_camera_fb_get();
+            if (stale) esp_camera_fb_return(stale);
 
-        /* Discard 1 stale frame so exposure/AEC reflects current lighting */
-        camera_fb_t *stale = esp_camera_fb_get();
-        if (stale) {
-            esp_camera_fb_return(stale);
-        }
+            camera_fb_t *fb = esp_camera_fb_get();
+            gpio_set_level(CAM_PIN_FLASH, 0);
 
-        camera_fb_t *fb = esp_camera_fb_get();
-        gpio_set_level(CAM_PIN_FLASH, 0);
-
-        if (!fb || fb->len < 4 || fb->len > s_snap_cap ||
-            fb->buf[0] != 0xFF || fb->buf[1] != 0xD8) {
-            if (fb) esp_camera_fb_return(fb);
-            s_jpeg_size = 0;
-            s_jpeg_crc16 = 0;
-            s_state = ST_ERR;
-            continue;
+            if (!fb || fb->len < 4 || fb->len > s_snap_cap ||
+                fb->buf[0] != 0xFF || fb->buf[1] != 0xD8) {
+                if (fb) esp_camera_fb_return(fb);
+                s_jpeg_size = 0;
+                s_jpeg_crc16 = 0;
+                s_state = ST_ERR;
+                continue;
+            }
+            uint16_t crc = crc16_ccitt(fb->buf, fb->len);
+            if (xSemaphoreTake(s_snap_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+                memcpy(s_snap_buf, fb->buf, fb->len);
+                s_jpeg_size = (uint32_t)fb->len;
+                s_jpeg_crc16 = crc;
+                s_frame_id++;
+                s_state = ST_READY;
+                xSemaphoreGive(s_snap_mux);
+            } else {
+                s_state = ST_ERR;
+            }
+            if (!flash) {
+                store_ring_frame(fb->buf, fb->len);
+                analyze_frame_vision(fb->buf, fb->len);
+            }
+            esp_camera_fb_return(fb);
+        } else if (s_state != ST_CAPTURING) {
+            /* Rolling 700 ms PSRAM pre-trigger ring buffer + structural vision analysis */
+            camera_fb_t *fb = esp_camera_fb_get();
+            if (fb) {
+                if (fb->len > 100 && fb->buf[0] == 0xFF && fb->buf[1] == 0xD8) {
+                    store_ring_frame(fb->buf, fb->len);
+                    analyze_frame_vision(fb->buf, fb->len);
+                }
+                esp_camera_fb_return(fb);
+            }
         }
-
-        uint16_t crc = crc16_ccitt(fb->buf, fb->len);
-        if (xSemaphoreTake(s_snap_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
-            memcpy(s_snap_buf, fb->buf, fb->len);
-            s_jpeg_size = (uint32_t)fb->len;
-            s_jpeg_crc16 = crc;
-            s_frame_id++;
-            s_state = ST_READY;
-            xSemaphoreGive(s_snap_mux);
-        } else {
-            s_state = ST_ERR;
-        }
-        esp_camera_fb_return(fb);
     }
 }
 
-static void fill_response(spi_resp_pkt_t *resp, uint32_t want_offset)
+static void fill_response(spi_resp_pkt_t *resp, uint32_t want_offset, bool want_vision)
 {
     memset(resp, 0, sizeof(*resp));
     memcpy(resp->magic, "CAM2", 4);
@@ -240,6 +477,20 @@ static void fill_response(spi_resp_pkt_t *resp, uint32_t want_offset)
     resp->reply_offset = 0xFFFFFFFFUL;
     resp->chunk_len = 0;
     resp->chunk_crc16 = 0;
+
+    if (want_vision) {
+        cam_vision_t v;
+        portENTER_CRITICAL(&s_vis_lock);
+        v = s_vision;
+        v.ring_count = s_ring_count;
+        v.ring_seq = s_ring_seq;
+        portEXIT_CRITICAL(&s_vis_lock);
+        memcpy(resp->payload, &v, sizeof(v));
+        resp->reply_offset = ROFF_VISION;
+        resp->chunk_len = sizeof(v);
+        resp->chunk_crc16 = crc16_ccitt(resp->payload, sizeof(v));
+        return;
+    }
 
     if (want_offset != 0xFFFFFFFFUL && s_snap_buf && s_state == ST_READY) {
         if (xSemaphoreTake(s_snap_mux, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -277,7 +528,6 @@ void app_main(void)
         esp_timer_start_periodic(led_tmr, 100000); /* 100 ms tick */
     }
 
-    /* Ensure SPI pins have clean input state until init */
     s_snap_mux = xSemaphoreCreateMutex();
     s_snap_buf = (uint8_t *)heap_caps_malloc(SNAP_BUF_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_snap_buf) {
@@ -286,18 +536,19 @@ void app_main(void)
         s_snap_buf = (uint8_t *)malloc(48 * 1024);
         s_snap_cap = s_snap_buf ? (48 * 1024) : 0;
     }
+    init_ring_and_vision();
 
     s_cam_ok = init_camera();
 
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    printf("@CAM_READY {\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"psram_kb\":%u,\"cam_ok\":%d,\"cap\":%u}\n",
+    printf("@CAM_READY {\"ver\":\"1.2\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"psram_kb\":%u,\"cam_ok\":%d,\"cap\":%u,\"ring\":%d}\n",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
            esp_psram_is_initialized() ? (unsigned)(esp_psram_get_size() / 1024U) : 0U,
-           s_cam_ok ? 1 : 0, (unsigned)s_snap_cap);
+           s_cam_ok ? 1 : 0, (unsigned)s_snap_cap, RING_SLOTS);
     fflush(stdout);
 
-    xTaskCreatePinnedToCore(capture_task, "cam_cap", 4096, NULL, 5, &s_cap_task, 1);
+    xTaskCreatePinnedToCore(capture_task, "cam_cap", 6144, NULL, 5, &s_cap_task, 1);
 
     /* Wait briefly so Main ESP32 has released IO0/IO2 and armed SPI3 */
     vTaskDelay(pdMS_TO_TICKS(150));
@@ -321,9 +572,11 @@ void app_main(void)
     WORD_ALIGNED_ATTR static uint8_t tx_buf[SPI_FRAME_SIZE];
     WORD_ALIGNED_ATTR static uint8_t rx_buf[SPI_FRAME_SIZE];
     uint32_t next_offset = 0xFFFFFFFFUL;
+    bool next_vision = false;
 
     while (1) {
-        fill_response((spi_resp_pkt_t *)tx_buf, next_offset);
+        fill_response((spi_resp_pkt_t *)tx_buf, next_offset, next_vision);
+        next_vision = false;
         memset(rx_buf, 0, sizeof(rx_buf));
 
         spi_slave_transaction_t t;
@@ -341,12 +594,20 @@ void app_main(void)
                 if (req->cmd == CMD_CAPTURE) {
                     if (s_state != ST_CAPTURING) {
                         s_req_flash = (req->flags & 0x01) != 0;
+                        s_req_capture = true;
                         s_state = ST_CAPTURING;
                         if (s_cap_task) xTaskNotifyGive(s_cap_task);
                     }
                     next_offset = 0xFFFFFFFFUL;
                 } else if (req->cmd == CMD_READ_CHUNK) {
                     next_offset = req->offset;
+                } else if (req->cmd == CMD_PREP_RING) {
+                    uint8_t back = (uint8_t)((req->flags >> 4) & 0x0F);
+                    prep_ring_to_snap(back);
+                    next_offset = 0xFFFFFFFFUL;
+                } else if (req->cmd == CMD_GET_VISION) {
+                    next_vision = true;
+                    next_offset = 0xFFFFFFFFUL;
                 } else {
                     next_offset = 0xFFFFFFFFUL;
                 }

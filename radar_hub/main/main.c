@@ -96,7 +96,7 @@ static void handle_cmd(char *line)
     static char out[1536];
 
     if (strcmp(line, "PING") == 0) {
-        u0_send("@PONG {\"fw\":\"radar_hub\",\"ver\":\"3.1\",\"net\":\"2g_only\",\"wifi\":0,\"bt\":0}\n");
+        u0_send("@PONG {\"fw\":\"radar_hub\",\"ver\":\"3.2\",\"net\":\"2g_only\",\"wifi\":0,\"bt\":0}\n");
     } else if (strcmp(line, "STATUS") == 0) {
         sec_config_t cfg;
         sec_cfg_get_copy(&cfg);
@@ -109,6 +109,8 @@ static void handle_cmd(char *line)
         bool cam_ok = false;
         uint32_t cam_up = 0;
         bool cam_on = cam_spi_ping(&cam_ok, &cam_up);
+        cam_vision_t vis;
+        cam_spi_get_cached_vision(&vis);
         bool lamp = false, siren = false;
         buzzer_mode_t buz = BUZ_OFF;
         actuators_get_state(&lamp, &siren, &buz);
@@ -118,13 +120,15 @@ static void handle_cmd(char *line)
         sys_rtc_fmt((uint32_t)sys_rtc_now_unix(), (uint32_t)(esp_timer_get_time() / 1000000LL), tstr, sizeof(tstr));
 
         snprintf(out, sizeof(out),
-                 "@STATUS {\"ver\":\"3.1\",\"wifi\":0,\"bt\":0,\"fsm\":\"%s\",\"time\":\"%s\",\"time_src\":\"%s\","
+                 "@STATUS {\"ver\":\"3.2\",\"wifi\":0,\"bt\":0,\"fsm\":\"%s\",\"time\":\"%s\",\"time_src\":\"%s\","
                  "\"boots\":%lu,\"rst\":\"%s\",\"wdt_rst\":%lu,\"bo_rst\":%lu,"
                  "\"ld_hz\":%u,\"ld_active\":%u,\"ld_inside\":%u,\"ld_ovf\":%lu,\"t0\":[%d,%d,%d],"
                  "\"cam_online\":%d,\"cam_ok\":%d,\"cam_up_ms\":%lu,\"cam_recov\":%lu,\"cam_led_en\":%d,"
+                 "\"vis\":[%u,%u,%u,%u],\"ring_cnt\":%u,\"cam_luma\":%u,\"cam_dark\":%u,\"cam_tamper\":%u,"
                  "\"lamp\":%d,\"siren\":%d,\"buz\":%d,"
                  "\"auto_lamp\":%d,\"auto_buz\":%d,\"auto_siren\":%d,\"auto_call\":%d,"
-                 "\"auto_sms\":%d,\"auto_bale\":%d,\"auto_answer\":%d,"
+                 "\"auto_sms\":%d,\"auto_bale\":%d,\"auto_answer\":%d,\"sched_en\":%d,"
+                 "\"live_on\":%d,\"live_edits\":%lu,\"bale_off\":%lld,\"faults_sent\":%lu,"
                  "\"boot_mode\":%u,\"boot_ch\":%u,\"boot_sent\":%d,\"apn\":\"%s\","
                  "\"sim_online\":%d,\"sim_state\":\"%s\",\"sim_vbat\":%d,\"sim_csq\":%d,"
                  "\"gprs_up\":%d,\"ip\":\"%s\",\"bale_online\":%d,\"tls_ok\":%d,"
@@ -142,10 +146,15 @@ static void handle_cmd(char *line)
                  (int)ls.targets[0].x_mm, (int)ls.targets[0].y_mm, (int)ls.targets[0].speed_cms,
                  cam_on ? 1 : 0, cam_ok ? 1 : 0, (unsigned long)cam_up,
                  (unsigned long)sup_get_cam_recoveries(), cfg.cam_led_en ? 1 : 0,
+                 (unsigned)vis.vis_left, (unsigned)vis.vis_center, (unsigned)vis.vis_right, (unsigned)vis.vis_max,
+                 (unsigned)vis.ring_count, (unsigned)vis.luma_mean,
+                 (unsigned)vis.dark_flag, (unsigned)vis.tamper_flag,
                  lamp ? 1 : 0, siren ? 1 : 0, (int)buz,
                  cfg.auto_lamp ? 1 : 0, cfg.auto_buzzer ? 1 : 0, cfg.auto_siren ? 1 : 0,
                  cfg.auto_call ? 1 : 0, cfg.auto_sms ? 1 : 0, cfg.auto_bale ? 1 : 0,
-                 cfg.auto_answer ? 1 : 0,
+                 cfg.auto_answer ? 1 : 0, cfg.sched_en ? 1 : 0,
+                 ms.live_active ? 1 : 0, (unsigned long)ms.live_edits,
+                 (long long)sys_rtc_get_bale_offset(), (unsigned long)ms.fault_alerts_sent,
                  (unsigned)cfg.boot_mode, (unsigned)cfg.boot_ch, ms.boot_sent ? 1 : 0, cfg.apn,
                  ms.online ? 1 : 0, ms.state, ms.vbat_mv, ms.csq,
                  ms.gprs_up ? 1 : 0, ms.ip, ms.bale_online ? 1 : 0, ms.tls_ok ? 1 : 0,
@@ -242,6 +251,46 @@ static void handle_cmd(char *line)
         }
         snprintf(out, sizeof(out), "@LOGS_END {\"count\":%d}\n", got);
         u0_send(out);
+    } else if (strcmp(line, "LIVE_PREVIEW") == 0) {
+        sec_config_t cfg;
+        sec_cfg_get_copy(&cfg);
+        ld_snapshot_t ls;
+        ld2450_get_snapshot(&ls);
+        modem_status_t ms;
+        sim800_modem_get_status(&ms);
+        bool lamp = false, siren = false;
+        actuators_get_state(&lamp, &siren, NULL);
+        cam_vision_t vis;
+        cam_spi_get_cached_vision(&vis);
+        static char lbuf[1024];
+        radar_format_live_blocks(&ls, &cfg, ms.csq, lamp, siren, &vis, lbuf, sizeof(lbuf));
+        u0_send("@LIVE_BEGIN\n");
+        u0_send(lbuf);
+        u0_send("\n@LIVE_END\n");
+    } else if (strcmp(line, "LIVE_START") == 0) {
+        sim800_modem_start_live_test();
+        u0_send("@ACK {\"cmd\":\"LIVE_START\",\"ok\":1}\n");
+    } else if (strcmp(line, "LIVE_STOP") == 0) {
+        sim800_modem_stop_live();
+        u0_send("@ACK {\"cmd\":\"LIVE_STOP\",\"ok\":1}\n");
+    } else if (strcmp(line, "PRE_SNAP") == 0) {
+        int64_t t0 = esp_timer_get_time() / 1000LL;
+        uint32_t jsz = 0;
+        snap_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        bool ok = false;
+        if (cam_spi_prepare_ring_jpeg(2, &jsz)) {
+            ok = cam_spi_stream_prepared(jsz, snap_uart_cb, &sc);
+            cam_spi_finish_stream();
+        }
+        char diag[128] = "";
+        cam_spi_get_last_diag(diag, sizeof(diag));
+        snprintf(out, sizeof(out),
+                 "@SNAP {\"ok\":%d,\"bytes\":%lu,\"ms\":%lu,\"soi\":\"%02X%02X\",\"eoi\":\"%02X%02X\",\"diag\":\"%s\"}\n",
+                 ok ? 1 : 0, (unsigned long)sc.total,
+                 (unsigned long)((esp_timer_get_time() / 1000LL) - t0),
+                 sc.first2[0], sc.first2[1], sc.last2[0], sc.last2[1], diag);
+        u0_send(out);
     } else if (strcmp(line, "BALE_TEST") == 0) {
         sim800_modem_force_bale_test();
         u0_send("@ACK {\"cmd\":\"BALE_TEST\",\"ok\":1}\n");
@@ -330,7 +379,7 @@ void app_main(void)
     ld2450_init();
     sim800_modem_init();
 
-    u0_send("@READY {\"fw\":\"radar_hub\",\"ver\":\"3.1\",\"net\":\"2g_only\",\"wifi\":0,\"bt\":0}\n");
+    u0_send("@READY {\"fw\":\"radar_hub\",\"ver\":\"3.2\",\"net\":\"2g_only\",\"wifi\":0,\"bt\":0}\n");
 
     static char line[CMD_BUF_SIZE];
     int pos = 0;

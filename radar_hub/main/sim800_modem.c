@@ -1,6 +1,7 @@
 #include "sim800_modem.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 #include "sys_supervisor.h"
 #include "actuators.h"
 #include "ld2450.h"
+#include "cam_spi.h"
 #include "radar_png.h"
 #include "bale_tls.h"
 #include "cmd_dispatch.h"
@@ -30,7 +32,18 @@ typedef struct {
     char text[160];
 } sms_job_t;
 
+typedef struct {
+    char key[12];
+    char msg[128];
+} fault_item_t;
+
+typedef struct {
+    char    key[12];
+    int64_t last_ms;
+} fault_cd_t;
+
 static QueueHandle_t      s_sms_q = NULL;
+static QueueHandle_t      s_fault_q = NULL;
 static SemaphoreHandle_t  s_uart_mux = NULL;
 static portMUX_TYPE       s_stat_lock = portMUX_INITIALIZER_UNLOCKED;
 
@@ -45,8 +58,18 @@ static volatile bool      s_clip_ready = false;
 static volatile bool      s_sms_pending = false;
 static volatile bool      s_intrusion_pending = false;
 static volatile bool      s_force_bale_test = false;
+static volatile bool      s_req_live_start = false;
+static volatile bool      s_req_live_stop = false;
 static volatile fsm_alert_info_t s_last_alert;
 static char               s_clip_num[28] = "";
+
+static bool               s_live_active = false;
+static int64_t            s_live_chat_id = 0;
+static int64_t            s_live_msg_id = 0;
+static int64_t            s_live_end_ms = 0;
+static int64_t            s_live_next_edit_ms = 0;
+static int                s_low_vbat_streak = 0;
+static fault_cd_t         s_fault_cds[6];
 
 static modem_status_t     s_stat = { .state = "INIT", .last_err = "BOOT" };
 
@@ -448,6 +471,17 @@ static void poll_health_locked(void)
         sync_rtc_from_cclk("NITZ");
     }
 
+    if (vbat > 0 && vbat < 3600) {
+        s_low_vbat_streak++;
+        if (s_low_vbat_streak == 2) {
+            char vmsg[64];
+            snprintf(vmsg, sizeof(vmsg), "FAULT: Low SIM800 VBAT (%dmV)", vbat);
+            sim800_modem_notify_fault("vbat", vmsg);
+        }
+    } else {
+        s_low_vbat_streak = 0;
+    }
+
     portENTER_CRITICAL(&s_stat_lock);
     s_stat.online = true;
     s_stat.vbat_mv = vbat;
@@ -699,13 +733,31 @@ static void handle_intrusion_locked(const sec_config_t *cfg)
 {
     fsm_alert_info_t info = s_last_alert;
     s_intrusion_pending = false;
+    /* Yield live view immediately on intrusion */
+    if (s_live_active) {
+        s_live_active = false;
+        portENTER_CRITICAL(&s_stat_lock);
+        s_stat.live_active = false;
+        portEXIT_CRITICAL(&s_stat_lock);
+    }
 
-    char cap[160];
-    snprintf(cap, sizeof(cap), "INTRUSION! src=%u n=%u pos=(%d,%d)mm",
+    /* Check AE/AWB-invariant visual column score against LD2450 target angle */
+    cam_vision_t vis;
+    memset(&vis, 0, sizeof(vis));
+    bool has_vis = cam_spi_get_vision(&vis);
+    const char *vis_tag = "VIS:--";
+    if (has_vis && vis.bg_frames >= 2) {
+        float ang = (info.y_mm > 0) ? (atan2f((float)info.x_mm, (float)info.y_mm) * 57.29578f) : 0.0f;
+        uint8_t col_score = (ang < -15.0f) ? vis.vis_left : ((ang > 15.0f) ? vis.vis_right : vis.vis_center);
+        vis_tag = (col_score >= 25) ? "VIS:MATCH" : "VIS:LOW";
+    }
+
+    char cap[168];
+    snprintf(cap, sizeof(cap), "INTRUSION! src=%u n=%u pos=(%d,%d)mm %s",
              (unsigned)info.src, (unsigned)info.inside_count,
-             (int)info.x_mm, (int)info.y_mm);
+             (int)info.x_mm, (int)info.y_mm, vis_tag);
 
-    /* Step A: Bale Radar PNG + Live Photo (Lamp already ON by alarm_fsm!) */
+    /* Step A: Bale Radar PNG + Pre-Trigger Ring Photo + Lamp Pre-Warm + Live Photo */
     if (cfg->auto_bale && cfg->bale_enabled && cfg->bale_token[0] && s_gprs_up) {
         ld_snapshot_t ls;
         ld2450_get_snapshot(&ls);
@@ -723,7 +775,19 @@ static void handle_intrusion_locked(const sec_config_t *cfg)
             if ((a->flags & (ADM_F_ACTIVE | ADM_F_ALERT_BALE)) != (ADM_F_ACTIVE | ADM_F_ALERT_BALE)) continue;
             if (a->bale_id == 0) continue;
             if (has_png) bale_tls_send_photo_buf(cfg->bale_token, a->bale_id, "radar.png", "image/png", png, png_len, cap);
-            bale_tls_send_cam_photo(cfg->bale_token, a->bale_id, !lamp, "INTRUSION OV2640 snapshot");
+            if (cfg->pre_photo_en && has_vis && vis.ring_count > 0) {
+                bale_tls_send_ring_photo(cfg->bale_token, a->bale_id, 2, "Pre-trigger (T-1.5s)");
+            }
+        }
+
+        /* 500 ms lamp pre-warm so OV2640 AE settles for a clear intrusion shot */
+        vTaskDelay(pdMS_TO_TICKS(500));
+        bool use_flash = (!lamp && vis.dark_flag);
+        for (int i = 0; i < SEC_MAX_ADMINS; ++i) {
+            const admin_entry_t *a = &cfg->admins[i];
+            if ((a->flags & (ADM_F_ACTIVE | ADM_F_ALERT_BALE)) != (ADM_F_ACTIVE | ADM_F_ALERT_BALE)) continue;
+            if (a->bale_id == 0) continue;
+            bale_tls_send_cam_photo(cfg->bale_token, a->bale_id, use_flash, "INTRUSION live photo");
         }
     }
 
@@ -742,13 +806,64 @@ static void handle_intrusion_locked(const sec_config_t *cfg)
     }
 }
 
+static void start_live_view_locked(const sec_config_t *cfg, int64_t chat_id)
+{
+    if (!cfg || !cfg->bale_token[0] || chat_id == 0) return;
+    ld_snapshot_t ls;
+    ld2450_get_snapshot(&ls);
+    modem_status_t ms;
+    sim800_modem_get_status(&ms);
+    bool lamp = false, siren = false;
+    actuators_get_state(&lamp, &siren, NULL);
+    cam_vision_t vis;
+    cam_spi_get_cached_vision(&vis);
+
+    static char lbuf[1024];
+    radar_format_live_blocks(&ls, cfg, ms.csq, lamp, siren, &vis, lbuf, sizeof(lbuf));
+    int64_t mid = 0;
+    if (bale_tls_send_text_id(cfg->bale_token, chat_id, lbuf, KB_LIVE, &mid) && mid > 0) {
+        int64_t now_ms = esp_timer_get_time() / 1000LL;
+        s_live_active = true;
+        s_live_chat_id = chat_id;
+        s_live_msg_id = mid;
+        s_live_end_ms = now_ms + 300000LL; /* 5-min safety auto-stop */
+        s_live_next_edit_ms = now_ms + 1800LL;
+        portENTER_CRITICAL(&s_stat_lock);
+        s_stat.live_active = true;
+        portEXIT_CRITICAL(&s_stat_lock);
+    } else {
+        bale_tls_send_text(cfg->bale_token, chat_id, "Failed starting live view.", KB_MAIN);
+    }
+}
+
+static void stop_live_view_locked(const sec_config_t *cfg, const char *reason)
+{
+    int64_t cid = s_live_chat_id;
+    s_live_active = false;
+    s_live_msg_id = 0;
+    portENTER_CRITICAL(&s_stat_lock);
+    s_stat.live_active = false;
+    portEXIT_CRITICAL(&s_stat_lock);
+    if (cid && cfg && cfg->bale_token[0] && s_gprs_up) {
+        bale_tls_send_text(cfg->bale_token, cid, reason ? reason : "Live radar stopped.", KB_MAIN);
+    }
+}
+
 static void fulfill_bale_cmd_locked(const sec_config_t *cfg, const bale_cmd_t *bc)
 {
     cmd_reply_t rep;
     if (!cmd_dispatch_exec("BALE", &bc->admin, bc->text, false, &rep)) return;
 
+    if (rep.action == CMD_ACT_LIVE_START) {
+        start_live_view_locked(cfg, bc->chat_id);
+        return;
+    }
+    if (rep.action == CMD_ACT_LIVE_STOP) {
+        stop_live_view_locked(cfg, "Live radar stopped.");
+        return;
+    }
     if (rep.action == CMD_ACT_REPLY_TEXT) {
-        bale_tls_send_text(cfg->bale_token, bc->chat_id, rep.text, rep.kb);
+        bale_tls_send_text(cfg->bale_token, bc->chat_id, rep.text, s_live_active ? KB_LIVE : rep.kb);
     } else if (rep.action == CMD_ACT_SEND_RADAR_PNG) {
         ld_snapshot_t ls;
         ld2450_get_snapshot(&ls);
@@ -767,6 +882,10 @@ static void fulfill_bale_cmd_locked(const sec_config_t *cfg, const bale_cmd_t *b
             }
         } else {
             bale_tls_send_text(cfg->bale_token, bc->chat_id, "Radar PNG encode overflow.", KB_MAIN);
+        }
+    } else if (rep.action == CMD_ACT_SEND_PRE_PHOTO) {
+        if (!bale_tls_send_ring_photo(cfg->bale_token, bc->chat_id, 2, "Pre-trigger ring frame")) {
+            bale_tls_send_text(cfg->bale_token, bc->chat_id, "No pre-trigger frame available.", KB_MAIN);
         }
     } else if (rep.action == CMD_ACT_SEND_CAM_PHOTO || rep.action == CMD_ACT_SEND_CAM_FLASH) {
         bool flash = (rep.action == CMD_ACT_SEND_CAM_FLASH);
@@ -805,11 +924,12 @@ static void modem_task(void *arg)
     int64_t gsm_reg_ms = 0;
     int64_t gprs_up_ms = 0;
     int64_t next_hb_ms = 0;
-    int64_t bale_offset = 0;
+    int64_t bale_offset = sys_rtc_get_bale_offset();
     bool boot_sms_done = false;
     bool boot_bale_done = false;
     bool sntp_tried = false;
     sms_job_t sjob;
+    fault_item_t fitem;
 
     while (1) {
         sup_kick(SUP_MODEM);
@@ -929,6 +1049,26 @@ static void modem_task(void *arg)
             send_sms_locked(sjob.phone, sjob.text);
         }
 
+        /* 5b. Active Fault Alerts (rate-limited to 1 per 15 min per fault key) */
+        while (reg_ok && xQueueReceive(s_fault_q, &fitem, 0) == pdTRUE) {
+            if (!cfg.fault_alerts) continue;
+            admin_entry_t owner;
+            if (!sec_cfg_get_owner(&owner)) continue;
+            bool delivered = false;
+            if (s_gprs_up && cfg.bale_enabled && owner.bale_id) {
+                delivered = bale_tls_send_text(cfg.bale_token, owner.bale_id, fitem.msg,
+                                               s_live_active ? KB_LIVE : KB_MAIN);
+            }
+            if (!delivered && owner.phone[0]) {
+                delivered = send_sms_locked(owner.phone, fitem.msg);
+            }
+            if (delivered) {
+                portENTER_CRITICAL(&s_stat_lock);
+                s_stat.fault_alerts_sent++;
+                portEXIT_CRITICAL(&s_stat_lock);
+            }
+        }
+
         /* 6. Incoming SMS check */
         if (reg_ok && (s_sms_pending || now_ms >= next_sms_ms)) {
             poll_sms_locked();
@@ -981,9 +1121,49 @@ static void modem_task(void *arg)
                     sntp_tried = true;
                     try_sntp_fallback_locked(cfg.apn);
                 }
+
+                /* CLI live start/stop hooks */
+                if (s_req_live_start) {
+                    s_req_live_start = false;
+                    admin_entry_t owner;
+                    if (sec_cfg_get_owner(&owner) && owner.bale_id) {
+                        start_live_view_locked(&cfg, owner.bale_id);
+                    }
+                }
+                if (s_req_live_stop) {
+                    s_req_live_stop = false;
+                    if (s_live_active) stop_live_view_locked(&cfg, "Live radar stopped.");
+                }
+
+                /* Live radar Option A editMessageText loop (manual ON/OFF, 5-min safety cutoff) */
+                if (s_live_active) {
+                    if (now_ms >= s_live_end_ms) {
+                        stop_live_view_locked(&cfg, "Live radar auto-stopped (5 min limit).");
+                    } else if (now_ms >= s_live_next_edit_ms) {
+                        ld_snapshot_t ls;
+                        ld2450_get_snapshot(&ls);
+                        bool lamp = false, siren = false;
+                        actuators_get_state(&lamp, &siren, NULL);
+                        cam_vision_t vis;
+                        cam_spi_get_cached_vision(&vis);
+                        static char lbuf[1024];
+                        radar_format_live_blocks(&ls, &cfg, st.csq, lamp, siren, &vis, lbuf, sizeof(lbuf));
+                        if (bale_tls_edit_text(cfg.bale_token, s_live_chat_id, s_live_msg_id, lbuf)) {
+                            portENTER_CRITICAL(&s_stat_lock);
+                            s_stat.live_edits++;
+                            portEXIT_CRITICAL(&s_stat_lock);
+                        }
+                        s_live_next_edit_ms = (esp_timer_get_time() / 1000LL) + 1800LL;
+                    }
+                }
+
                 bale_cmd_t cmds[2];
                 uint32_t blk_inc = 0;
-                int n = bale_tls_get_updates(cfg.bale_token, &bale_offset, 8, cmds, 2, &blk_inc);
+                int64_t prev_off = bale_offset;
+                int n = bale_tls_get_updates(cfg.bale_token, &bale_offset, s_live_active ? 1 : 8, cmds, 2, &blk_inc);
+                if (bale_offset != prev_off) {
+                    sys_rtc_set_bale_offset(bale_offset);
+                }
                 char berr[48];
                 bale_tls_last_err(berr, sizeof(berr));
                 if (blk_inc > 0) {
@@ -1020,6 +1200,8 @@ void sim800_modem_init(void)
 {
     s_uart_mux = xSemaphoreCreateMutex();
     s_sms_q = xQueueCreate(6, sizeof(sms_job_t));
+    s_fault_q = xQueueCreate(4, sizeof(fault_item_t));
+    memset(s_fault_cds, 0, sizeof(s_fault_cds));
 
     bale_transport_t tr = {
         .tcp_open = sim_tcp_open,
@@ -1032,6 +1214,41 @@ void sim800_modem_init(void)
     bale_tls_init(&tr);
 
     xTaskCreatePinnedToCore(modem_task, "sim800_modem", 14336, NULL, 3, NULL, 0);
+}
+
+void sim800_modem_notify_fault(const char *key, const char *msg)
+{
+    if (!s_fault_q || !key || !msg) return;
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    int free_i = -1;
+    for (int i = 0; i < 6; ++i) {
+        if (s_fault_cds[i].key[0] && strcmp(s_fault_cds[i].key, key) == 0) {
+            if ((now_ms - s_fault_cds[i].last_ms) < 900000LL) return; /* 15-min rate limit */
+            s_fault_cds[i].last_ms = now_ms;
+            free_i = i;
+            break;
+        }
+        if (free_i < 0 && !s_fault_cds[i].key[0]) free_i = i;
+    }
+    if (free_i >= 0 && !s_fault_cds[free_i].key[0]) {
+        strlcpy(s_fault_cds[free_i].key, key, sizeof(s_fault_cds[free_i].key));
+        s_fault_cds[free_i].last_ms = now_ms;
+    }
+    fault_item_t f;
+    memset(&f, 0, sizeof(f));
+    strlcpy(f.key, key, sizeof(f.key));
+    strlcpy(f.msg, msg, sizeof(f.msg));
+    xQueueSend(s_fault_q, &f, 0);
+}
+
+void sim800_modem_start_live_test(void)
+{
+    s_req_live_start = true;
+}
+
+void sim800_modem_stop_live(void)
+{
+    s_req_live_stop = true;
 }
 
 void sim800_modem_pause(void)

@@ -29,3 +29,7 @@ const char *sys_rtc_time_src(void);
 int64_t     sys_rtc_sync_age_s(void);
 void        sys_rtc_fmt(uint32_t ts_unix, uint32_t uptime_s, char *out, size_t out_sz);
 bool        sys_rtc_parse_irst(const char *str, int64_t *out_utc);
+bool        sys_rtc_get_irst_hm(int *out_yday, int *out_min_of_day);
+
+int64_t     sys_rtc_get_bale_offset(void);
+void        sys_rtc_set_bale_offset(int64_t offset);

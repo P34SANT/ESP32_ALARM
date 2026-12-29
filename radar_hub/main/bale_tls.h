@@ -31,7 +31,11 @@ bool bale_tls_get_me(const char *token, char *bot_user_out, size_t out_sz);
 int  bale_tls_get_updates(const char *token, int64_t *io_offset, int timeout_s,
                           bale_cmd_t *out_cmds, int max_cmds, uint32_t *out_blocked_inc);
 bool bale_tls_send_text(const char *token, int64_t chat_id, const char *text, bale_kb_t kb);
+bool bale_tls_send_text_id(const char *token, int64_t chat_id, const char *text,
+                           bale_kb_t kb, int64_t *out_msg_id);
+bool bale_tls_edit_text(const char *token, int64_t chat_id, int64_t msg_id, const char *text);
 bool bale_tls_send_photo_buf(const char *token, int64_t chat_id,
                              const char *filename, const char *mime,
                              const uint8_t *data, size_t len, const char *caption);
 bool bale_tls_send_cam_photo(const char *token, int64_t chat_id, bool flash, const char *caption);
+bool bale_tls_send_ring_photo(const char *token, int64_t chat_id, uint8_t steps_back, const char *caption);

@@ -55,19 +55,19 @@ static void fmt_status(bool compact_sms, cmd_reply_t *out)
     bool cam_ok = false;
     uint32_t cam_up = 0;
     bool cam_on = cam_spi_ping(&cam_ok, &cam_up);
+    cam_vision_t vis;
+    cam_spi_get_cached_vision(&vis);
     char tstr[24];
     sys_rtc_fmt((uint32_t)sys_rtc_now_unix(), 0, tstr, sizeof(tstr));
 
     if (compact_sms) {
         snprintf(out->text, sizeof(out->text),
-            "%s %s(%s) LD:%uHz IN:%u CAM:%s L:%d S:%d AutoS:%d Ans:%d Boot:%s/%s",
+            "%s %s(%s) LD:%uHz IN:%u CAM:%s/R%u L:%d S:%d Sch:%d",
             alarm_fsm_state_name(alarm_fsm_get_state()),
             tstr, sys_rtc_time_src(),
             (unsigned)ls.hz, (unsigned)ls.inside_count,
-            cam_on ? (cam_ok ? "OK" : "ER") : "NO",
-            lamp ? 1 : 0, siren ? 1 : 0,
-            cfg.auto_siren ? 1 : 0, cfg.auto_answer ? 1 : 0,
-            boot_mode_name(cfg.boot_mode), boot_ch_name(cfg.boot_ch));
+            cam_on ? (cam_ok ? "OK" : "ER") : "NO", (unsigned)vis.ring_count,
+            lamp ? 1 : 0, siren ? 1 : 0, cfg.sched_en ? 1 : 0);
         out->text[155] = '\0';
         return;
     }
@@ -78,14 +78,15 @@ static void fmt_status(bool compact_sms, cmd_reply_t *out)
     sys_rtc_get_boot_info(&bi);
 
     snprintf(out->text, sizeof(out->text),
-        "ESP_RADAR v3.1 (2G Only, No WiFi/BT)\n"
+        "ESP_RADAR v3.2 (2G Only, No WiFi/BT)\n"
         "State: %s | IRST: %s (%s)\n"
         "Boots: %lu (%s) | Heap: %luB\n"
         "LD2450: %uHz | %u inside / %u active | T1:(%d,%d)mm\n"
-        "CAM: %s | RedLED: %s | Lamp: %s | Siren: %s\n"
+        "CAM: %s | Ring:%u | Vis L:%u C:%u R:%u | Y:%u%s%s\n"
+        "RedLED: %s | Lamp: %s | Siren: %s\n"
         "Auto: Lamp=%d Buz=%d Siren=%d Call=%d SMS=%d Bale=%d Ans=%d\n"
-        "Boot: %s via %s | APN: %s\n"
-        "Cfg: slot%c #%lu | Log: %lu/%lu (%luKB)",
+        "Sched: %s (%02u:%02u->%02u:%02u) | Faults:%d | Pre:%d\n"
+        "Boot: %s via %s | Fusion:%u | Log:%lu/%lu",
         alarm_fsm_state_name(alarm_fsm_get_state()),
         tstr, sys_rtc_time_src(),
         (unsigned long)bi.boot_count, sys_rtc_reset_name(bi.last_reset_reason),
@@ -93,13 +94,20 @@ static void fmt_status(bool compact_sms, cmd_reply_t *out)
         (unsigned)ls.hz, (unsigned)ls.inside_count, (unsigned)ls.active_count,
         (int)ls.targets[0].x_mm, (int)ls.targets[0].y_mm,
         cam_on ? (cam_ok ? "OK" : "ERR") : "OFF",
+        (unsigned)vis.ring_count,
+        (unsigned)vis.vis_left, (unsigned)vis.vis_center, (unsigned)vis.vis_right,
+        (unsigned)vis.luma_mean, vis.dark_flag ? " DARK" : "", vis.tamper_flag ? " TAMPER!" : "",
         cfg.cam_led_en ? "ON" : "OFF",
         lamp ? "ON" : "OFF", siren ? "ON" : "OFF",
         cfg.auto_lamp, cfg.auto_buzzer, cfg.auto_siren,
         cfg.auto_call, cfg.auto_sms, cfg.auto_bale, cfg.auto_answer,
-        boot_mode_name(cfg.boot_mode), boot_ch_name(cfg.boot_ch), cfg.apn,
-        sec_cfg_active_slot() ? 'B' : 'A', (unsigned long)sec_cfg_seq(),
-        (unsigned long)ev_used, (unsigned long)ev_cap, (unsigned long)ev_kb);
+        cfg.sched_en ? "ON" : "OFF",
+        cfg.sched_arm_min / 60, cfg.sched_arm_min % 60,
+        cfg.sched_disarm_min / 60, cfg.sched_disarm_min % 60,
+        cfg.fault_alerts ? 1 : 0, cfg.pre_photo_en ? 1 : 0,
+        boot_mode_name(cfg.boot_mode), boot_ch_name(cfg.boot_ch),
+        (unsigned)cfg.fusion_mode,
+        (unsigned long)ev_used, (unsigned long)ev_cap);
 }
 
 static void fmt_settings(const sec_config_t *cfg, bool compact_sms, cmd_reply_t *out)
@@ -117,24 +125,26 @@ static void fmt_settings(const sec_config_t *cfg, bool compact_sms, cmd_reply_t 
     }
     snprintf(out->text, sizeof(out->text),
         "Settings (slot %c #%lu):\n"
-        "siren: %s (auto, max %us) | lamp: %s | buzzer: %s\n"
-        "call: %s (ring %us) | sms: %s | bale: %s\n"
-        "answer: %s (admin mic) | camled: %s (red LED)\n"
-        "boot: %s | bootch: %s | hb: %uh\n"
-        "delay: exit %us / entry %us | apn: %s\n"
-        "zone: [%.2f,%.2f] x [%.2f,%.2f]m | mask: %s",
+        "siren: %s (max %us) | lamp: %s | buzzer: %s\n"
+        "call: %s (%us) | sms: %s | bale: %s | answer: %s\n"
+        "camled: %s | faults: %s | prephoto: %s\n"
+        "sched: %s (%02u:%02u->%02u:%02u) | fusion: %s\n"
+        "boot: %s | bootch: %s | hb: %uh | apn: %s\n"
+        "zone: [%.2f,%.2f]x[%.2f,%.2f]m | mask: %s",
         sec_cfg_active_slot() ? 'B' : 'A', (unsigned long)sec_cfg_seq(),
         cfg->auto_siren ? "ON" : "OFF", cfg->siren_max_s,
-        cfg->auto_lamp ? "ON" : "OFF",
-        cfg->auto_buzzer ? "ON" : "OFF",
+        cfg->auto_lamp ? "ON" : "OFF", cfg->auto_buzzer ? "ON" : "OFF",
         cfg->auto_call ? "ON" : "OFF", cfg->call_ring_s,
-        cfg->auto_sms ? "ON" : "OFF",
-        cfg->auto_bale ? "ON" : "OFF",
+        cfg->auto_sms ? "ON" : "OFF", cfg->auto_bale ? "ON" : "OFF",
         cfg->auto_answer ? "ON" : "OFF",
         cfg->cam_led_en ? "ON" : "OFF",
+        cfg->fault_alerts ? "ON" : "OFF", cfg->pre_photo_en ? "ON" : "OFF",
+        cfg->sched_en ? "ON" : "OFF",
+        cfg->sched_arm_min / 60, cfg->sched_arm_min % 60,
+        cfg->sched_disarm_min / 60, cfg->sched_disarm_min % 60,
+        cfg->fusion_mode == FUSION_RADAR_ONLY ? "radar" : "verify",
         boot_mode_name(cfg->boot_mode), boot_ch_name(cfg->boot_ch),
-        cfg->heartbeat_hours,
-        cfg->exit_delay_s, cfg->entry_delay_s, cfg->apn,
+        cfg->heartbeat_hours, cfg->apn,
         (double)cfg->zone_xmin_mm / 1000.0, (double)cfg->zone_xmax_mm / 1000.0,
         (double)cfg->zone_ymin_mm / 1000.0, (double)cfg->zone_ymax_mm / 1000.0,
         cfg->mask_enabled ? "ON" : "OFF");
@@ -176,6 +186,7 @@ static bool handle_set(const char *args, bool compact_sms, cmd_reply_t *out)
         strcasecmp(key, "answer") == 0 || strcasecmp(key, "ans") == 0 ||
         strcasecmp(key, "call") == 0 || strcasecmp(key, "sms") == 0 ||
         strcasecmp(key, "bale") == 0 || strcasecmp(key, "camled") == 0 ||
+        strcasecmp(key, "faults") == 0 || strcasecmp(key, "prephoto") == 0 ||
         strcasecmp(key, "lamppol") == 0 || strcasecmp(key, "sirenpol") == 0) {
         if (!is_on_word(val) && !is_off_word(val)) {
             snprintf(out->text, sizeof(out->text), "Usage: SET %s on|off", key);
@@ -191,6 +202,8 @@ static bool handle_set(const char *args, bool compact_sms, cmd_reply_t *out)
         else if (strcasecmp(key, "sms") == 0) { ov = cfg.auto_sms; cfg.auto_sms = nv; }
         else if (strcasecmp(key, "bale") == 0) { ov = cfg.auto_bale; cfg.auto_bale = nv; }
         else if (strcasecmp(key, "camled") == 0) { ov = cfg.cam_led_en; cfg.cam_led_en = nv; }
+        else if (strcasecmp(key, "faults") == 0) { ov = cfg.fault_alerts; cfg.fault_alerts = nv; }
+        else if (strcasecmp(key, "prephoto") == 0) { ov = cfg.pre_photo_en; cfg.pre_photo_en = nv; }
         else if (strcasecmp(key, "lamppol") == 0) { ov = cfg.lamp_active_low; cfg.lamp_active_low = nv; }
         else if (strcasecmp(key, "sirenpol") == 0) { ov = cfg.siren_active_low; cfg.siren_active_low = nv; }
 
@@ -200,6 +213,47 @@ static bool handle_set(const char *args, bool compact_sms, cmd_reply_t *out)
         evlog_append(EV_CFG_SAVE, nv ? 1 : 0, 0, key);
         snprintf(out->text, sizeof(out->text), "%s: %s -> %s (saved #%lu)",
                  key, ov ? "ON" : "OFF", nv ? "ON" : "OFF", (unsigned long)sec_cfg_seq());
+        return true;
+    }
+
+    if (strcasecmp(key, "sched") == 0) {
+        int h1 = 0, m1 = 0, h2 = 0, m2 = 0;
+        if (is_on_word(val)) {
+            cfg.sched_en = true;
+            sec_cfg_set_and_save(&cfg);
+            evlog_append(EV_CFG_SAVE, 1, 0, "sched");
+        } else if (is_off_word(val)) {
+            cfg.sched_en = false;
+            sec_cfg_set_and_save(&cfg);
+            evlog_append(EV_CFG_SAVE, 0, 0, "sched");
+        } else if (sscanf(val, "%d:%d %d:%d", &h1, &m1, &h2, &m2) == 4 &&
+                   h1 >= 0 && h1 <= 23 && m1 >= 0 && m1 <= 59 &&
+                   h2 >= 0 && h2 <= 23 && m2 >= 0 && m2 <= 59) {
+            cfg.sched_arm_min = (uint16_t)(h1 * 60 + m1);
+            cfg.sched_disarm_min = (uint16_t)(h2 * 60 + m2);
+            sec_cfg_set_and_save(&cfg);
+            evlog_append(EV_CFG_SAVE, (int16_t)cfg.sched_arm_min, (int16_t)cfg.sched_disarm_min, "sched_tm");
+        } else {
+            snprintf(out->text, sizeof(out->text), "Usage: SET sched on|off OR HH:MM HH:MM");
+            return true;
+        }
+        snprintf(out->text, sizeof(out->text), "sched: %s (%02u:%02u -> %02u:%02u IRST, saved #%lu)",
+                 cfg.sched_en ? "ON" : "OFF",
+                 cfg.sched_arm_min / 60, cfg.sched_arm_min % 60,
+                 cfg.sched_disarm_min / 60, cfg.sched_disarm_min % 60,
+                 (unsigned long)sec_cfg_seq());
+        return true;
+    }
+
+    if (strcasecmp(key, "fusion") == 0) {
+        if (strcasecmp(val, "radar") == 0) cfg.fusion_mode = FUSION_RADAR_ONLY;
+        else if (strcasecmp(val, "verify") == 0 || strcasecmp(val, "ai") == 0) cfg.fusion_mode = FUSION_RADAR_AND_AI;
+        else { snprintf(out->text, sizeof(out->text), "Usage: SET fusion radar|verify"); return true; }
+        sec_cfg_set_and_save(&cfg);
+        evlog_append(EV_CFG_SAVE, cfg.fusion_mode, 0, "fusion");
+        snprintf(out->text, sizeof(out->text), "fusion: %s (saved #%lu)",
+                 cfg.fusion_mode == FUSION_RADAR_ONLY ? "radar" : "verify",
+                 (unsigned long)sec_cfg_seq());
         return true;
     }
 
@@ -532,6 +586,20 @@ bool cmd_dispatch_exec(const char *src_tag,
         sec_config_t cfg; sec_cfg_get_copy(&cfg);
         toggle_bool_setting("CAM Red LED", &cfg.cam_led_en, &cfg, "cam_led_en", true, out); return true;
     }
+    if (strcasecmp(s, "Schedule") == 0) {
+        sec_config_t cfg; sec_cfg_get_copy(&cfg);
+        toggle_bool_setting("Schedule", &cfg.sched_en, &cfg, "sched_en", false, out); return true;
+    }
+    if (strcasecmp(s, "Live") == 0) {
+        out->action = CMD_ACT_LIVE_START;
+        out->kb = KB_LIVE;
+        return true;
+    }
+    if (strcasecmp(s, "Stop Live") == 0) {
+        out->action = CMD_ACT_LIVE_STOP;
+        out->kb = KB_MAIN;
+        return true;
+    }
     if (strcasecmp(s, "Boot Notify") == 0) {
         sec_config_t cfg; sec_cfg_get_copy(&cfg);
         uint8_t ov = cfg.boot_mode;
@@ -606,6 +674,9 @@ bool cmd_dispatch_exec(const char *src_tag,
         return true;
     }
     if (strcmp(tok, "radar") == 0) { out->action = CMD_ACT_SEND_RADAR_PNG; return true; }
+    if (strcmp(tok, "live") == 0) { out->action = CMD_ACT_LIVE_START; out->kb = KB_LIVE; return true; }
+    if (strcmp(tok, "stop") == 0) { out->action = CMD_ACT_LIVE_STOP; out->kb = KB_MAIN; return true; }
+    if (strcmp(tok, "prephoto") == 0 || strcmp(tok, "ring") == 0) { out->action = CMD_ACT_SEND_PRE_PHOTO; return true; }
     if (strcmp(tok, "photo") == 0 || strcmp(tok, "pic") == 0 || strcmp(tok, "cam") == 0) {
         out->action = CMD_ACT_SEND_CAM_PHOTO; return true;
     }

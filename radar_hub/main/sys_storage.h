@@ -114,6 +114,13 @@ typedef struct {
     uint8_t  boot_ch;           /* BOOT_CH_AUTO / BALE / SMS / BOTH */
     bool     cam_led_en;        /* ESP32-CAM red status LED (GPIO33, no flashlight) */
 
+    /* v5: Daily IRST schedule (OFF by default), fault alerts, pre-trigger ring photo */
+    bool     sched_en;
+    uint16_t sched_arm_min;     /* Minutes after midnight IRST (default 23:00 = 1380) */
+    uint16_t sched_disarm_min;  /* Minutes after midnight IRST (default 07:00 = 420) */
+    bool     fault_alerts;
+    bool     pre_photo_en;
+
     /* Irancell 2G GPRS + Bale Bot */
     char     apn[32];
     bool     bale_enabled;

@@ -7,10 +7,13 @@
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "pin_map.h"
+#include "sys_rtc.h"
 #include "sys_storage.h"
 #include "cam_spi.h"
 #include "cam_flasher.h"
 #include "ld2450.h"
+#include "alarm_fsm.h"
+#include "sim800_modem.h"
 
 static portMUX_TYPE    s_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t         s_last_kick_ms[SUP_COUNT];
@@ -65,7 +68,12 @@ static void supervisor_task(void *arg)
 
     int64_t boot_ms = esp_timer_get_time() / 1000LL;
     int64_t next_cam_ms = boot_ms + 15000;
+    int64_t next_vis_ms = boot_ms + 6000;
+    int64_t next_sched_ms = boot_ms + 10000;
     int cam_fail_streak = 0;
+    int tamper_streak = 0;
+    int last_arm_yday = -1;
+    int last_disarm_yday = -1;
     bool ota_marked = false;
     bool tripped = false;
 
@@ -109,10 +117,12 @@ static void supervisor_task(void *arg)
                 if (!s_ld_fault) {
                     s_ld_fault = true;
                     evlog_append(EV_FAULT, (int16_t)(ld_age / 1000), 0, "ld2450_silent");
+                    sim800_modem_notify_fault("ld", "FAULT: LD2450 radar silent >4s");
                 }
             } else if (s_ld_fault) {
                 s_ld_fault = false;
                 evlog_append(EV_RECOVERY, 0, 0, "ld2450_ok");
+                sim800_modem_notify_fault("ld_ok", "RECOVERY: LD2450 radar online");
             }
         }
 
@@ -128,9 +138,55 @@ static void supervisor_task(void *arg)
                 if (cam_fail_streak >= 3) {
                     cam_fail_streak = 0;
                     recover_cam_module();
+                    sim800_modem_notify_fault("cam", "FAULT: ESP32-CAM SPI reset triggered");
                 }
             } else {
                 cam_fail_streak = 0;
+            }
+        }
+
+        /* 3b. Poll CAM structural vision + tamper detection every 5 s */
+        if (!flashing && now_ms >= next_vis_ms) {
+            next_vis_ms = now_ms + 5000;
+            cam_vision_t vis;
+            if (cam_spi_get_vision(&vis)) {
+                sensor_event_t aev = {
+                    .src = SENSOR_SRC_CAM_AI,
+                    .confidence = vis.vis_max,
+                    .inside_count = vis.vis_max >= 35 ? 1 : 0,
+                    .x_mm = 0,
+                    .y_mm = 0,
+                    .speed_cms = 0,
+                    .ts_ms = now_ms,
+                };
+                alarm_fsm_post_sensor(&aev);
+                if (vis.tamper_flag && vis.bg_frames >= 3) {
+                    tamper_streak++;
+                    if (tamper_streak == 3) {
+                        evlog_append(EV_FAULT, (int16_t)vis.luma_mean, 0, "cam_tamper");
+                        sim800_modem_notify_fault("tamper", "FAULT: ESP32-CAM lens covered/tampered");
+                    }
+                } else {
+                    tamper_streak = 0;
+                }
+            }
+        }
+
+        /* 3c. Daily IRST schedule (OFF by default, gated strictly on synced RTC) */
+        if (now_ms >= next_sched_ms) {
+            next_sched_ms = now_ms + 10000;
+            sec_config_t cfg;
+            sec_cfg_get_copy(&cfg);
+            int yday = 0, mod = 0;
+            if (cfg.sched_en && sys_rtc_get_irst_hm(&yday, &mod)) {
+                if (mod == (int)cfg.sched_arm_min && last_arm_yday != yday) {
+                    last_arm_yday = yday;
+                    alarm_fsm_arm("SCHED");
+                }
+                if (mod == (int)cfg.sched_disarm_min && last_disarm_yday != yday) {
+                    last_disarm_yday = yday;
+                    alarm_fsm_disarm("SCHED");
+                }
             }
         }
 

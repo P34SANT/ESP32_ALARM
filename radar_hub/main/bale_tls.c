@@ -30,8 +30,8 @@ static char               s_last_err[48] = "INIT";
 /* Static shared scratch buffers (single modem task owns bale_tls) */
 static char s_hdr[1024];
 static char s_resp[4096];
-static char s_body[1536];
-static char s_esc[768];
+static char s_body[2048];
+static char s_esc[1280];
 static char s_mhdr[640];
 
 static void set_err(const char *e)
@@ -569,26 +569,35 @@ int bale_tls_get_updates(const char *token, int64_t *io_offset, int timeout_s,
 static const char *KB_MAIN_JSON =
     ",\"reply_markup\":{\"keyboard\":["
     "[\"Arm\",\"Disarm\",\"Status\"],"
-    "[\"Radar\",\"Photo\",\"Flash\"],"
-    "[\"Lamp\",\"Siren 30s\",\"Silence\"],"
-    "[\"Settings\",\"Users\",\"Logs\"]"
+    "[\"Live\",\"Radar\",\"Photo\"],"
+    "[\"Lamp\",\"Flash\",\"Silence\"],"
+    "[\"Siren 30s\",\"Settings\",\"Logs\"]"
     "],\"resize_keyboard\":true}";
 
 static const char *KB_SETTINGS_JSON =
     ",\"reply_markup\":{\"keyboard\":["
     "[\"Auto-Siren\",\"Auto-Lamp\",\"Auto-Buzzer\"],"
-    "[\"Auto-Answer\",\"Boot Notify\",\"Boot Channel\"],"
-    "[\"Auto-Call\",\"Auto-SMS\",\"Auto-Bale\"],"
-    "[\"CAM LED\",\"Show Settings\",\"Back\"]"
+    "[\"Auto-Answer\",\"Schedule\",\"CAM LED\"],"
+    "[\"Boot Notify\",\"Boot Channel\",\"Users\"],"
+    "[\"Auto-Call\",\"Auto-SMS\",\"Back\"]"
     "],\"resize_keyboard\":true}";
 
-bool bale_tls_send_text(const char *token, int64_t chat_id, const char *text, bale_kb_t kb)
+static const char *KB_LIVE_JSON =
+    ",\"reply_markup\":{\"keyboard\":["
+    "[\"Stop Live\",\"Photo\"],"
+    "[\"Lamp\",\"Siren 30s\"]"
+    "],\"resize_keyboard\":true}";
+
+bool bale_tls_send_text_id(const char *token, int64_t chat_id, const char *text,
+                           bale_kb_t kb, int64_t *out_msg_id)
 {
+    if (out_msg_id) *out_msg_id = 0;
     if (!token || !token[0] || chat_id == 0 || !text) return false;
     json_escape(text, s_esc, sizeof(s_esc));
     const char *markup = "";
     if (kb == KB_MAIN) markup = KB_MAIN_JSON;
     else if (kb == KB_SETTINGS) markup = KB_SETTINGS_JSON;
+    else if (kb == KB_LIVE) markup = KB_LIVE_JSON;
     int blen = snprintf(s_body, sizeof(s_body), "{\"chat_id\":%lld,\"text\":\"%s\"%s}",
                         (long long)chat_id, s_esc, markup);
     if (blen <= 0 || blen >= (int)sizeof(s_body)) return false;
@@ -602,6 +611,43 @@ bool bale_tls_send_text(const char *token, int64_t chat_id, const char *text, ba
     int status = 0;
     int rlen = do_http_req(s_mhdr, (const uint8_t *)s_body, (size_t)blen,
                            &status, s_resp, sizeof(s_resp), 15000);
+    if (rlen >= 0 && status == 200) {
+        if (out_msg_id && rlen > 0) {
+            const char *end = s_resp + rlen;
+            const char *res = jobj_get(s_resp, end, "result");
+            if (res && *res == '{') {
+                const char *rend = skip_val(res, end);
+                jparse_i64(jobj_get(res, rend, "message_id"), rend, out_msg_id);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool bale_tls_send_text(const char *token, int64_t chat_id, const char *text, bale_kb_t kb)
+{
+    return bale_tls_send_text_id(token, chat_id, text, kb, NULL);
+}
+
+bool bale_tls_edit_text(const char *token, int64_t chat_id, int64_t msg_id, const char *text)
+{
+    if (!token || !token[0] || chat_id == 0 || msg_id == 0 || !text) return false;
+    json_escape(text, s_esc, sizeof(s_esc));
+    int blen = snprintf(s_body, sizeof(s_body),
+                        "{\"chat_id\":%lld,\"message_id\":%lld,\"text\":\"%s\"}",
+                        (long long)chat_id, (long long)msg_id, s_esc);
+    if (blen <= 0 || blen >= (int)sizeof(s_body)) return false;
+    snprintf(s_mhdr, sizeof(s_mhdr),
+             "POST /bot%s/editMessageText HTTP/1.1\r\n"
+             "Host: " BALE_HOST "\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %d\r\n"
+             "Connection: keep-alive\r\n\r\n",
+             token, blen);
+    int status = 0;
+    int rlen = do_http_req(s_mhdr, (const uint8_t *)s_body, (size_t)blen,
+                           &status, s_resp, sizeof(s_resp), 12000);
     return (rlen >= 0 && status == 200);
 }
 
@@ -669,6 +715,44 @@ bool bale_tls_send_cam_photo(const char *token, int64_t chat_id, bool flash, con
 
     static const char ftr[] = "\r\n--" BALE_BOUNDARY "--\r\n";
     int plen = build_photo_part_hdr(s_body, sizeof(s_body), chat_id, "cam.jpg", "image/jpeg", caption);
+    size_t total = (size_t)plen + (size_t)jsz + (sizeof(ftr) - 1);
+    snprintf(s_mhdr, sizeof(s_mhdr),
+             "POST /bot%s/sendPhoto HTTP/1.1\r\n"
+             "Host: " BALE_HOST "\r\n"
+             "Content-Type: multipart/form-data; boundary=" BALE_BOUNDARY "\r\n"
+             "Content-Length: %lu\r\n"
+             "Connection: keep-alive\r\n\r\n",
+             token, (unsigned long)total);
+
+    bool ok = ssl_write_all((const uint8_t *)s_mhdr, strlen(s_mhdr), 15000) &&
+              ssl_write_all((const uint8_t *)s_body, (size_t)plen, 15000) &&
+              cam_spi_stream_prepared(jsz, cam_ssl_chunk_cb, NULL) &&
+              ssl_write_all((const uint8_t *)ftr, sizeof(ftr) - 1, 15000);
+    cam_spi_finish_stream();
+
+    if (!ok) {
+        bale_tls_reset();
+        return false;
+    }
+    int status = 0;
+    int rlen = http_read_response(&status, s_resp, sizeof(s_resp), 25000);
+    if (rlen < 0) { bale_tls_reset(); return false; }
+    return (status == 200);
+}
+
+bool bale_tls_send_ring_photo(const char *token, int64_t chat_id, uint8_t steps_back, const char *caption)
+{
+    if (!token || !token[0] || chat_id == 0) return false;
+    if (!s_tls_up && !tls_connect()) return false;
+
+    uint32_t jsz = 0;
+    if (!cam_spi_prepare_ring_jpeg(steps_back, &jsz)) {
+        set_err("RING_PREP_ERR");
+        return false;
+    }
+
+    static const char ftr[] = "\r\n--" BALE_BOUNDARY "--\r\n";
+    int plen = build_photo_part_hdr(s_body, sizeof(s_body), chat_id, "pre.jpg", "image/jpeg", caption);
     size_t total = (size_t)plen + (size_t)jsz + (sizeof(ftr) - 1);
     snprintf(s_mhdr, sizeof(s_mhdr),
              "POST /bot%s/sendPhoto HTTP/1.1\r\n"

@@ -17,6 +17,7 @@ typedef struct {
     uint32_t brownout_resets;
     uint32_t panic_resets;
     int32_t  last_reset_reason;
+    int64_t  bale_offset;
     uint32_t crc32;
 } rtc_persist_t;
 
@@ -182,4 +183,32 @@ bool sys_rtc_parse_irst(const char *str, int64_t *out_utc)
     int64_t irst_epoch = days * 86400LL + hh * 3600LL + mm * 60LL + ss;
     *out_utc = irst_epoch - IRST_OFFSET_S;
     return true;
+}
+
+bool sys_rtc_get_irst_hm(int *out_yday, int *out_min_of_day)
+{
+    int64_t now = sys_rtc_now_unix();
+    if (now < 1735689600LL) return false;
+    time_t t = (time_t)(now + IRST_OFFSET_S);
+    struct tm tm_buf;
+    gmtime_r(&t, &tm_buf);
+    if (out_yday) *out_yday = tm_buf.tm_yday;
+    if (out_min_of_day) *out_min_of_day = tm_buf.tm_hour * 60 + tm_buf.tm_min;
+    return true;
+}
+
+int64_t sys_rtc_get_bale_offset(void)
+{
+    uint32_t calc = sys_crc32(&s_rtc, offsetof(rtc_persist_t, crc32));
+    if (s_rtc.magic == RTC_STATE_MAGIC && s_rtc.crc32 == calc) {
+        return s_rtc.bale_offset;
+    }
+    return 0;
+}
+
+void sys_rtc_set_bale_offset(int64_t offset)
+{
+    if (offset < 0) return;
+    s_rtc.bale_offset = offset;
+    s_rtc.crc32 = sys_crc32(&s_rtc, offsetof(rtc_persist_t, crc32));
 }

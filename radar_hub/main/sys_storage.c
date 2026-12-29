@@ -19,7 +19,7 @@
 #endif
 
 #define SEC_CFG_MAGIC       0x53454333UL /* "SEC3" */
-#define SEC_CFG_VERSION     4
+#define SEC_CFG_VERSION     5
 #define CFG_SLOT_A_OFF      0x0000
 #define CFG_SLOT_B_OFF      0x4000
 #define CFG_SECTOR_SZ       4096
@@ -104,6 +104,11 @@ void sec_cfg_defaults(sec_config_t *cfg)
     cfg->boot_mode = BOOT_ALL;
     cfg->boot_ch = BOOT_CH_AUTO;
     cfg->cam_led_en = true;
+    cfg->sched_en = false;       /* Daily IRST schedule OFF by default */
+    cfg->sched_arm_min = 23 * 60;
+    cfg->sched_disarm_min = 7 * 60;
+    cfg->fault_alerts = true;
+    cfg->pre_photo_en = true;
 
     strlcpy(cfg->apn, SEC_DEFAULT_APN, sizeof(cfg->apn));
     cfg->bale_enabled = true;
